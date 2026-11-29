@@ -119,14 +119,9 @@ mod input {
         }
     }
 
-    /// Shows the palette. Returns false when the window is not parked, so
-    /// the caller shows it the usual way.
-    pub fn reveal(window: isize) -> bool {
-        if window == 0 {
-            return false;
-        }
+    /// Uncloaks the parked palette, which is still off screen.
+    pub fn reveal(window: isize) {
         cloak(HWND(window as *mut std::ffi::c_void), false);
-        true
     }
 
     /// Hides the palette and gives the keyboard back to `focus_to` if the
@@ -192,9 +187,7 @@ mod input {
         0
     }
 
-    pub fn reveal(_window: isize) -> bool {
-        false
-    }
+    pub fn reveal(_window: isize) {}
 
     pub fn conceal(_window: isize, _focus_to: isize) -> bool {
         false
@@ -497,7 +490,10 @@ impl Hud {
         self.presented = true;
         self.window_shown = true;
         self.focus_requested = true;
-        if !input::reveal(self.window_handle) {
+        if self.window_handle != 0 {
+            // Uncloaked and drawn off screen already.
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(self.position));
+        } else {
             // The window was created hidden so its position and first frame
             // could be ready before it appears.
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -509,6 +505,12 @@ impl Hud {
             ));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Whether the palette window stays visible to eframe between uses.
+    pub fn parked(&self) -> bool {
+        self.window_handle != 0
     }
 
     /// Hides the palette window; it stays alive for the next use.
@@ -605,8 +607,14 @@ impl Hud {
     /// visibly jumps from an estimate to the real size.
     pub fn ready_to_present(&mut self, window_height: f32, desired_height: f32) -> bool {
         self.hidden_frames = self.hidden_frames.saturating_add(1);
-        // A cloaked window shows its last frame when revealed, so the new
-        // content must have been drawn once.
+        // Windows may drop the frames a cloaked window draws, so revealing
+        // it could show the previous use's last frame. It is uncloaked while
+        // still off screen, draws there once more, and only then moves to
+        // the cursor; see `present`.
+        if self.window_handle != 0 && self.hidden_frames == 1 {
+            input::reveal(self.window_handle);
+            self.window_shown = true;
+        }
         let drawn = self.window_handle == 0 || self.hidden_frames > 1;
         drawn && ((window_height - desired_height).abs() <= 1.0 || self.hidden_frames > 4)
     }
@@ -1002,38 +1010,35 @@ impl Hud {
                     .map(|l| l.label.clone())
                     .unwrap_or_else(|| selected_language.clone());
 
-                // Quiet combo: same hover-only treatment as the two icon
-                // buttons, scoped so TextEdits keep their own surfaces.
-                ui.scope(|ui| {
-                    ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                    ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-                    ui.style_mut().visuals.widgets.hovered.bg_fill = theme.surface_hover;
-                    ui.style_mut().visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-                    ui.style_mut().visuals.widgets.active.bg_fill = theme.surface_active;
-                    ui.style_mut().visuals.widgets.active.bg_stroke = Stroke::NONE;
-                    egui::ComboBox::from_id_salt("hud_language_select")
-                        .selected_text(
-                            RichText::new(icons::WORLD)
-                                .font(FontId::proportional(14.0))
-                                .color(theme.text_secondary),
-                        )
-                        .width(36.0)
-                        .show_ui(ui, |ui| {
-                            for lang in standard_languages() {
-                                if ui
-                                    .selectable_label(*selected_language == lang.code, &lang.label)
-                                    .clicked()
-                                {
-                                    *selected_language = lang.code.clone();
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text(format!("Language: {lang_label}"))
-                        .rect
-                        .left()
-                })
-                .inner
+                // The same quiet icon button as the two beside it, so the
+                // globe lines up with them; a dropdown draws its label lower.
+                let mut picker = egui::text::LayoutJob::default();
+                for (glyph, size) in [(icons::WORLD, 14.0), (" ", 6.0), (icons::CHEVRON_DOWN, 10.0)] {
+                    picker.append(
+                        glyph,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: FontId::proportional(size),
+                            color: theme.text_secondary,
+                            valign: egui::Align::Center,
+                            ..Default::default()
+                        },
+                    );
+                }
+                let response = ui
+                    .add(egui::Button::new(picker).fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
+                    .on_hover_text(format!("Language: {lang_label}"));
+                egui::Popup::menu(&response).show(|ui| {
+                    for lang in standard_languages() {
+                        if ui
+                            .selectable_label(*selected_language == lang.code, &lang.label)
+                            .clicked()
+                        {
+                            *selected_language = lang.code.clone();
+                        }
+                    }
+                });
+                response.rect.left()
             })
             .inner
         });

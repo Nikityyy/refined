@@ -291,11 +291,14 @@ fn handle_hotkey_events(
             payload.snapshot,
         );
         // The builder only moves the window when the position changes,
-        // and the palette may have been dragged elsewhere since.
-        ctx.send_viewport_cmd_to(
-            crate::hud::viewport_id(),
-            ViewportCommand::OuterPosition(hud.position),
-        );
+        // and the palette may have been dragged elsewhere since. A parked
+        // window moves when it is presented, after drawing off screen.
+        if !hud.parked() {
+            ctx.send_viewport_cmd_to(
+                crate::hud::viewport_id(),
+                ViewportCommand::OuterPosition(hud.position),
+            );
+        }
         ctx.request_repaint_of(crate::hud::viewport_id());
         opened = true;
     }
