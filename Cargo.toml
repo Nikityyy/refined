@@ -19,6 +19,8 @@ tray-icon = "0.26"
 ureq = { version = "3", default-features = false, features = ["json", "native-tls-no-default"] }
 sha2 = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# Already part of egui; reads the text font's vertical metrics.
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
@@ -44,8 +46,7 @@ features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux has no Segoe fonts; egui's bundled fonts cover text and icons.
 eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "default_fonts", "x11", "wayland"] }
-arboard = { version = "3.7", default-features = false }
-x11rb = { version = "0.13", features = ["xtest"] }
+x11rb = { version = "0.13", features = ["xtest", "xfixes", "res"] }
 gtk = "0.18"
 libloading = "0.8"
 

@@ -20,6 +20,7 @@ ICONS = [
     "Checkmark", "Edit", "Copy", "Refresh", "ChevronDown", "ChevronUp",
     "ListBulleted", "CloseCircle", "Replace", "Add", "Download", "SaveFloppy",
     "Visibility", "Minimize", "Maximize", "Text", "ListMultiSelect",
+    "Filter", "Undo",
 ]
 FIRST = 0xF1000
 EM, ASCENT, DESCENT = 1000, 800, 200

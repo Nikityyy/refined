@@ -21,8 +21,10 @@ pub struct TriggerPayload {
     pub cursor_y: i32,
     pub target_hwnd: isize,
     pub source: crate::hud::Source,
-    /// Always false: the primary selection answers at once.
+    /// The selection check is still running; its result follows.
     pub detecting: bool,
+    /// The clipboard before the shortcut's copy, put back afterwards.
+    pub snapshot: Option<crate::clipboard::ClipboardSnapshot>,
 }
 
 /// X keysym of the settings key ("X", "4", "F3").
@@ -48,25 +50,34 @@ fn modifiers(cfg: &HotkeyConfig) -> Option<ModMask> {
     }
 }
 
-/// Captures the highlighted or copied text and opens the palette at the pointer.
+/// Captures the highlighted or copied text and opens the palette at the
+/// pointer. A slow app's late copy follows as a second message.
 pub fn trigger(ctx: &eframe::egui::Context, sender: &Sender<HotkeyEvent>) {
-    let Some(cap) = crate::clipboard::capture_selection_with_window() else { return };
+    let Some((cap, pending)) = crate::clipboard::capture_selection_with_window() else { return };
     let (cursor_x, cursor_y) = crate::x11::pointer().map_or_else(
         || crate::x11::screen_size().map_or((400, 300), |(w, h)| (w / 2, h / 3)),
         |(x, y, _)| (x, y),
     );
-    if sender
-        .send(HotkeyEvent::Open(TriggerPayload {
-            selected_text: cap.text,
-            cursor_x,
-            cursor_y,
-            target_hwnd: cap.target_window,
-            source: cap.source,
-            detecting: false,
-        }))
-        .is_ok()
-    {
-        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+    let opened = sender.send(HotkeyEvent::Open(TriggerPayload {
+        selected_text: cap.text,
+        cursor_x,
+        cursor_y,
+        target_hwnd: cap.target_window,
+        source: cap.source,
+        detecting: pending.is_some(),
+        snapshot: cap.snapshot,
+    }));
+    if opened.is_err() {
+        return;
+    }
+    ctx.request_repaint_of(crate::hud::viewport_id());
+    ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+    if let Some(pending) = pending {
+        let _ = sender.send(match pending.finish() {
+            Some(text) => HotkeyEvent::SelectionFound(text),
+            None => HotkeyEvent::SelectionChecked,
+        });
+        ctx.request_repaint_of(crate::hud::viewport_id());
     }
 }
 
@@ -125,7 +136,19 @@ pub fn start_hotkey_listener(
                 let _ = conn.flush();
             }
             match conn.poll_for_event() {
-                Ok(Some(Event::KeyPress(_))) => trigger(&ctx, &sender),
+                Ok(Some(Event::KeyPress(_))) => {
+                    // The key grab holds the whole keyboard until the
+                    // shortcut's key is released, so the Ctrl+C sent for
+                    // the capture would come back here instead of reaching
+                    // the editor. The round trip makes the release take
+                    // effect before the other connection sends keys.
+                    // eframe delays repaints of a hidden window by up to
+                    // 100 ms; asking now overlaps that wait with the capture.
+                    ctx.request_repaint_of(crate::hud::viewport_id());
+                    let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                    let _ = conn.get_input_focus().map(|cookie| cookie.reply());
+                    trigger(&ctx, &sender);
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => std::thread::sleep(Duration::from_millis(30)),
                 Err(_) => break,

@@ -2812,7 +2812,6 @@ dependencies = [
 name = "refined"
 version = "0.4.2"
 dependencies = [
- "arboard",
  "chrono",
  "eframe",
  "gtk",
@@ -2821,6 +2820,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa",
  "tray-icon",
  "ureq",
  "windows",

@@ -419,10 +419,10 @@ impl Studio {
 
                 // Search box with fixed size, a clear button, and a leading
                 // search icon so the field is findable at a glance.
-                if !self.history_search.is_empty() {
-                    if ui.add_sized([24.0, 26.0], egui::Button::new(RichText::new(icons::CLEAR).font(FontId::proportional(11.0)).color(theme.text_secondary)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("Clear search").clicked() {
-                        self.history_search.clear();
-                    }
+                if !self.history_search.is_empty()
+                    && ui.add_sized([24.0, 26.0], egui::Button::new(RichText::new(icons::CLEAR).font(FontId::proportional(11.0)).color(theme.text_secondary)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("Clear search").clicked()
+                {
+                    self.history_search.clear();
                 }
                 ui.add_sized(
                     [220.0, 26.0],
@@ -597,7 +597,7 @@ impl Studio {
                             } else {
                                 // Char-boundary-safe preview: raw byte slicing
                                 // would panic on multi-byte UTF-8 (umlauts, CJK).
-                                let preview = truncate_chars(&crate::rich_text::readable(&entry.refined_text), 140);
+                                let preview = truncate_chars(&crate::rich_text::shown(&entry.refined_text), 140);
                                 ui.label(RichText::new(preview).font(FontId::proportional(14.0)).color(theme.text_primary));
                             }
                         });
@@ -893,7 +893,7 @@ impl Studio {
                             }
                         }
                         // Stable: ties keep the order of the actions list.
-                        rows.sort_by(|a, b| b.1.cmp(&a.1));
+                        rows.sort_by_key(|row| std::cmp::Reverse(row.1));
 
                         // Beyond 7 rows the tail rolls into "Other" so the
                         // percentages still sum to 100 instead of silently
@@ -1100,16 +1100,16 @@ impl Studio {
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !action.is_builtin {
-                                        if ui.add_sized([64.0, 24.0], egui::Button::new(RichText::new(format!("{} Delete", icons::TRASH)).color(theme.diff_del_text)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("Delete this custom action").clicked() {
-                                            delete_action_id = Some(action.id.clone());
-                                        }
+                                    if !action.is_builtin
+                                        && ui.add_sized([64.0, 24.0], egui::Button::new(RichText::new(format!("{} Delete", icons::TRASH)).color(theme.diff_del_text)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).on_hover_text("Delete this custom action").clicked()
+                                    {
+                                        delete_action_id = Some(action.id.clone());
                                     }
 
-                                    if action.is_modified() {
-                                        if spectrum_button(ui, Some(icons::REFRESH), "Reset to default", false, theme).clicked() {
-                                            reset_action_id = Some(action.id.clone());
-                                        }
+                                    if action.is_modified()
+                                        && spectrum_button(ui, Some(icons::REFRESH), "Reset to default", false, theme).clicked()
+                                    {
+                                        reset_action_id = Some(action.id.clone());
                                     }
 
                                     // Reorder controls: the list order is the
@@ -1751,7 +1751,7 @@ fn fmt_thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

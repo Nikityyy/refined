@@ -70,15 +70,18 @@ mod input {
         }
     }
 
-    /// Native handle of the palette window, with Windows 11 rounded
-    /// corners and without the open animation.
-    pub fn prepare_window() -> isize {
+    /// Readies the palette window for use without hiding it: cloaked by
+    /// the window manager, off screen, and with Windows 11 rounded corners
+    /// and no open animation. eframe delays repaints of hidden windows by
+    /// up to 100 ms, so the palette stays visible to eframe and is only
+    /// cloaked between uses. Returns its native handle, or 0 until it exists.
+    pub fn park() -> isize {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Graphics::Dwm::{
             DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         };
-        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_SHOWNOACTIVATE};
 
         let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), w!("Refined HUD")) }) else {
             return 0;
@@ -98,7 +101,63 @@ mod input {
                 std::mem::size_of_val(&DWMWCP_ROUND) as u32,
             );
         }
+        conceal(hwnd.0 as isize, 0);
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         hwnd.0 as isize
+    }
+
+    fn cloak(window: HWND, cloaked: bool) {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+        let cloak = i32::from(cloaked);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                window,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&cloak).cast(),
+                std::mem::size_of_val(&cloak) as u32,
+            );
+        }
+    }
+
+    /// Shows the palette. Returns false when the window is not parked, so
+    /// the caller shows it the usual way.
+    pub fn reveal(window: isize) -> bool {
+        if window == 0 {
+            return false;
+        }
+        cloak(HWND(window as *mut std::ffi::c_void), false);
+        true
+    }
+
+    /// Hides the palette and gives the keyboard back to `focus_to` if the
+    /// palette had it. Returns false when the window is not parked.
+    pub fn conceal(window: isize, focus_to: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsWindow, SetForegroundWindow, SetWindowPos, SWP_NOACTIVATE,
+            SWP_NOSIZE, SWP_NOZORDER,
+        };
+        if window == 0 {
+            return false;
+        }
+        let hwnd = HWND(window as *mut std::ffi::c_void);
+        let target = HWND(focus_to as *mut std::ffi::c_void);
+        unsafe {
+            if GetForegroundWindow() == hwnd && focus_to != 0 && IsWindow(Some(target)).as_bool() {
+                let _ = SetForegroundWindow(target);
+            }
+            cloak(hwnd, true);
+            // Off screen too, so the cloaked window can never take a click.
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        true
     }
 }
 
@@ -128,22 +187,36 @@ mod input {
         x11::screen_size().map(|(width, height)| (0, 0, width, height))
     }
 
-    pub fn prepare_window() -> isize {
+    /// X11 has no cloaking, so the palette window is hidden between uses.
+    pub fn park() -> isize {
         0
+    }
+
+    pub fn reveal(_window: isize) -> bool {
+        false
+    }
+
+    pub fn conceal(_window: isize, _focus_to: isize) -> bool {
+        false
     }
 }
 
 pub const WIDTH: f32 = 480.0;
-/// The "Copied text" card above the actions, including its spacing.
+/// The "Copied text" card above the actions, including its spacing. Only
+/// the first, still hidden frame uses this estimate; see `fit_height`.
 const SOURCE_CARD_HEIGHT: f32 = 62.0;
+/// Where the text comes from, the number of actions, the custom language
+/// field, and an error message: what the palette's height depends on.
+type LayoutKey = (Source, usize, bool, bool);
+
+/// More actions than this scroll, with half of the next row in view.
+const VISIBLE_ACTIONS: f32 = 9.0;
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("refined_hud")
 }
 
-/// Messages from the shortcut listener to the palette. Only Windows sends
-/// the check results; Linux reads the primary selection at once.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Messages from the shortcut listener to the palette.
 pub enum HotkeyEvent {
     Open(crate::hotkey::TriggerPayload),
     /// A slow app answered the copy after the palette opened.
@@ -166,7 +239,7 @@ pub enum Source {
     /// Highlighted text, replaced in place.
     Selection,
     /// Text copied earlier, used when nothing is highlighted. The result
-    /// goes back to the clipboard; nothing is pasted.
+    /// is pasted at the cursor or copied, depending on Settings.
     Clipboard,
     /// Neither: nothing highlighted and no text on the clipboard.
     Nothing,
@@ -221,9 +294,26 @@ pub struct Hud {
     /// [`HotkeyEvent::SelectionFound`].
     detecting: bool,
     queued_run: Option<QueuedRun>,
-    /// Window height that fits the diff without empty space, measured in
-    /// the last frame, so a short diff gets a short window.
-    diff_fit_height: Option<f32>,
+    /// The clipboard before the shortcut's copy; see [`Self::close`].
+    snapshot: Option<crate::clipboard::ClipboardSnapshot>,
+    /// Whether the editor read the pasted result.
+    paste_rx: Option<Receiver<bool>>,
+    /// Window height that fits the content without empty space or a
+    /// needless scroll bar, measured in the last frame. Font metrics differ
+    /// between systems, so an estimate is either too short or too tall.
+    fit_height: Option<f32>,
+    /// The palette's fitted height, the most the diff may take.
+    palette_height: Option<f32>,
+    /// Fitted palette heights by layout, so a reopened palette starts at
+    /// its size: resizing the still hidden window costs a frame, and eframe
+    /// draws hidden windows at most every 100 ms.
+    measured: Vec<(LayoutKey, f32)>,
+    /// Whether the window is on screen, so hiding it happens once.
+    window_shown: bool,
+    /// Whether `input::park` ran.
+    parked: bool,
+    /// Frames drawn while the window was still hidden.
+    hidden_frames: u8,
     pub target_hwnd: isize,
     pub selected_index: usize,
     pub custom_rewrite_input: String,
@@ -291,9 +381,16 @@ impl Hud {
             original_text: String::new(),
             source: Source::Selection,
             paste_copied: true,
-            diff_fit_height: None,
+            fit_height: None,
+            palette_height: None,
+            measured: Vec::new(),
+            window_shown: false,
+            parked: false,
+            hidden_frames: 0,
             detecting: false,
             queued_run: None,
+            snapshot: None,
+            paste_rx: None,
             target_hwnd: 0,
             selected_index: 0,
             custom_rewrite_input: String::new(),
@@ -311,6 +408,7 @@ impl Hud {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         text: String,
@@ -319,14 +417,23 @@ impl Hud {
         x: i32,
         y: i32,
         target_hwnd: isize,
+        snapshot: Option<crate::clipboard::ClipboardSnapshot>,
     ) {
+        // Pressing the shortcut again while the palette is open: the first
+        // snapshot still holds the clipboard from before either copy.
+        if !self.is_visible || self.snapshot.is_none() {
+            self.snapshot = snapshot;
+        }
         // Invalidate any in-flight run from a previous HUD session.
         self.worker_rx = None;
+        self.paste_rx = None;
         self.original_text = text;
         self.source = source;
         self.detecting = detecting;
         self.queued_run = None;
-        self.diff_fit_height = None;
+        self.fit_height = None;
+        self.palette_height = None;
+        self.hidden_frames = 0;
         self.target_hwnd = target_hwnd;
         self.is_visible = true;
         self.presented = false;
@@ -335,7 +442,6 @@ impl Hud {
         self.custom_rewrite_input.clear();
         self.error_message = None;
         self.seen_focus = false;
-        self.window_handle = 0;
         self.dragging = false;
         self.outside_input_down = input::escape_down() || input::mouse_button_down();
         self.focus_requested = false;
@@ -344,7 +450,12 @@ impl Hud {
         self.position = compute_clamped_hud_pos(x, y, WIDTH, 530.0);
     }
 
+    /// Also puts back the clipboard the shortcut's copy replaced, unless the
+    /// result was pasted (its paste restores it) or copied on purpose.
     pub fn close(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.restore_if_copied_by(target(self.target_hwnd));
+        }
         self.is_visible = false;
         self.presented = false;
         self.state = HudState::SelectingAction;
@@ -373,30 +484,43 @@ impl Hud {
         ctx.request_repaint_of(viewport_id());
     }
 
+    /// Prepares the window once it exists; see `input::park`.
+    pub fn park(&mut self, ctx: &egui::Context) {
+        if !self.parked {
+            self.parked = true;
+            self.window_handle = input::park();
+            ctx.request_repaint();
+        }
+    }
+
     pub fn present(&mut self, ctx: &egui::Context) {
-        // Winit creates the window hidden so its initial position and the
-        // first GL frame can be ready before the palette appears.
-        self.window_handle = input::prepare_window();
         self.presented = true;
+        self.window_shown = true;
         self.focus_requested = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        // X11 window managers ignore the stacking request made while the
-        // window was still unmapped, so the editor would cover the diff.
-        #[cfg(not(windows))]
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-            egui::WindowLevel::AlwaysOnTop,
-        ));
+        if !input::reveal(self.window_handle) {
+            // The window was created hidden so its position and first frame
+            // could be ready before it appears.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            // X11 window managers ignore the stacking request made while the
+            // window was still unmapped, so the editor would cover the diff.
+            #[cfg(not(windows))]
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
+    /// Hides the palette window; it stays alive for the next use.
     pub fn close_window(&mut self, ctx: &egui::Context) {
         self.close();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd_to(
-            egui::ViewportId::ROOT,
-            egui::ViewportCommand::RequestPaintWhileHidden,
-        );
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        if std::mem::take(&mut self.window_shown) {
+            if !input::conceal(self.window_handle, self.target_hwnd) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            // The root's logic learns that the palette closed.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
 
     fn pointer_over_window(&self, ui: &Ui) -> bool {
@@ -445,30 +569,46 @@ impl Hud {
     }
 
     pub fn desired_height(&self, settings: &AppSettings) -> f32 {
+        if let Some(fit) = self.fit_height {
+            return fit.round();
+        }
+        let key = self.layout_key(settings);
+        if let Some((_, height)) = self.measured.iter().find(|(k, _)| *k == key) {
+            return height.round();
+        }
         if self.source == Source::Nothing {
             return 200.0;
         }
-        let action_rows = settings.actions.len().min(9);
-        let palette = (48.0 + action_rows as f32 * 37.0).max(274.0);
-        if let (HudState::DiffView { .. }, Some(fit)) = (&self.state, self.diff_fit_height) {
-            return fit.min(palette).round();
-        }
-        palette
-            + if settings.selected_language == "custom" {
-                32.0
-            } else {
-                0.0
-            }
-            + if self.error_message.is_some() {
-                72.0
-            } else {
-                0.0
-            }
-            + if self.source == Source::Clipboard {
-                SOURCE_CARD_HEIGHT
-            } else {
-                0.0
-            }
+        let action_rows = (settings.actions.len() as f32).min(VISIBLE_ACTIONS);
+        (48.0 + action_rows * 37.0).max(274.0)
+            + if settings.selected_language == "custom" { 32.0 } else { 0.0 }
+            + if self.error_message.is_some() { 72.0 } else { 0.0 }
+            + if self.source == Source::Clipboard { SOURCE_CARD_HEIGHT } else { 0.0 }
+    }
+
+    fn layout_key(&self, settings: &AppSettings) -> LayoutKey {
+        (
+            self.source,
+            settings.actions.len(),
+            settings.selected_language == "custom",
+            self.error_message.is_some(),
+        )
+    }
+
+    fn remember_height(&mut self, settings: &AppSettings, height: f32) {
+        let key = self.layout_key(settings);
+        self.measured.retain(|(k, _)| *k != key);
+        self.measured.push((key, height));
+    }
+
+    /// The window is shown once its size fits the content, so it never
+    /// visibly jumps from an estimate to the real size.
+    pub fn ready_to_present(&mut self, window_height: f32, desired_height: f32) -> bool {
+        self.hidden_frames = self.hidden_frames.saturating_add(1);
+        // A cloaked window shows its last frame when revealed, so the new
+        // content must have been drawn once.
+        let drawn = self.window_handle == 0 || self.hidden_frames > 1;
+        drawn && ((window_height - desired_height).abs() <= 1.0 || self.hidden_frames > 4)
     }
 
     /// Activates the action at `idx`: rewrite-as actions open the custom
@@ -544,7 +684,7 @@ impl Hud {
                 Ok(resp) => {
                     let (diff_chunks, stats) = compute_diff(
                         &crate::rich_text::readable(&original),
-                        &crate::rich_text::readable(&resp.text),
+                        &crate::rich_text::shown(&resp.text),
                     );
                     HudWorkerMsg::Success {
                         refined_text: resp.text,
@@ -570,6 +710,17 @@ impl Hud {
         ctx: &egui::Context,
         on_save_history: &mut dyn FnMut(HistoryEntry),
     ) {
+        // An editor that never read the result did not paste it; the result
+        // stayed on the clipboard instead.
+        if let Some(Ok(read)) = self.paste_rx.as_ref().map(Receiver::try_recv) {
+            self.paste_rx = None;
+            if let HudState::DiffView { applied, copied, .. } = &mut self.state {
+                if !read {
+                    *applied = false;
+                    *copied = true;
+                }
+            }
+        }
         let Some(rx) = &self.worker_rx else { return };
         let msg = match rx.try_recv() {
             Ok(msg) => msg,
@@ -596,16 +747,36 @@ impl Hud {
                 // from the clipboard is pasted at the cursor even unchanged,
                 // since the document does not contain it yet.
                 let paste = if from_clipboard { self.paste_copied } else { changed };
+                let (paste_tx, paste_rx) = channel();
+                let wake = ctx.clone();
                 let applied = paste
                     && crate::clipboard::replace_selection_in_target(
                         target(self.target_hwnd),
                         &refined_text,
+                        &mut self.snapshot,
+                        Box::new(move |read| {
+                            if paste_tx.send(read).is_ok() {
+                                wake.request_repaint_of(viewport_id());
+                            }
+                        }),
                     );
+                if applied {
+                    self.paste_rx = Some(paste_rx);
+                }
                 // Otherwise the result takes the copied text's place on the
                 // clipboard, ready for Ctrl+V.
                 let copied = !applied
                     && from_clipboard
                     && crate::clipboard::copy_refinement(&refined_text);
+                if copied {
+                    self.snapshot = None;
+                } else if !applied {
+                    // Nothing goes to the clipboard, so the copy made for the
+                    // capture need not wait for the palette to close.
+                    if let Some(snapshot) = self.snapshot.take() {
+                        snapshot.restore_if_copied_by(target(self.target_hwnd));
+                    }
+                }
                 if applied && self.target_hwnd != 0 {
                     self.awaiting_paste_blur = true;
                     self.focus_requested = true;
@@ -916,7 +1087,9 @@ impl Hud {
         }
 
         let should_close = std::cell::Cell::new(false);
-        let mut diff_fit = None;
+        let copied_now = std::cell::Cell::new(false);
+        let mut fit = None;
+        let window = ctx.content_rect().height();
 
         if self.source == Source::Nothing {
             let combo = format!("{}+{}", settings.hotkey.modifier, settings.hotkey.key);
@@ -946,6 +1119,10 @@ impl Hud {
                     should_close.set(true);
                 }
             });
+            // The frame around this UI adds its 12 px margin below.
+            let fit = ui.min_rect().bottom() + 12.0;
+            self.fit_height = Some(fit);
+            self.remember_height(settings, fit);
             if should_close.get() {
                 self.close();
             }
@@ -1049,7 +1226,7 @@ impl Hud {
 
                 // Render action items list in a scrollable container so
                 // every row stays reachable even with many custom actions.
-                egui::ScrollArea::vertical()
+                let list = egui::ScrollArea::vertical()
                     .max_height(ui.available_height())
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -1064,6 +1241,11 @@ impl Hud {
                             self.activate(&ctx, actions, idx, groq_config, lang);
                         }
                     });
+                let rows = action_count as f32;
+                let pitch = list.content_size.y / rows;
+                let wanted = list.content_size.y.min((VISIBLE_ACTIONS + 0.5) * pitch);
+                // The window minus the list's current share, plus all of it.
+                fit = Some(window - list.inner_rect.height() + wanted);
             }
             HudState::RewriteAsInput { action_idx } => {
                 let Some(action) = actions.get(*action_idx) else {
@@ -1237,6 +1419,10 @@ impl Hud {
                         let max_height = (diff_height - 26.0).max(14.0);
                         let shown = egui::ScrollArea::vertical()
                             .max_height(max_height)
+                            // egui's default keeps the box 64 px tall even
+                            // for one line, which the fitted window cannot
+                            // account for.
+                            .min_scrolled_height(20.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -1244,9 +1430,10 @@ impl Hud {
                             });
                         // Everything but the diff box keeps its size, so the
                         // fitting window is this one minus the box's spare room.
-                        let wanted = shown.content_size.y.max(60.0);
-                        let window = ui.ctx().content_rect().height();
-                        diff_fit = Some(window - max_height + wanted);
+                        let wanted = shown.content_size.y.max(20.0);
+                        // Never taller than the palette was.
+                        let cap = self.palette_height.unwrap_or(f32::INFINITY);
+                        fit = Some((window - max_height + wanted).min(cap));
                     });
 
                 ui.add_space(10.0);
@@ -1254,17 +1441,17 @@ impl Hud {
                     // Every verb carries an icon + label + keycap chip: one
                     // consistent pattern across the app.
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                    if kbd_button(ui, Some(icons::COPY), "Copy", Some("Ctrl+C"), false, theme)
+                    let copy = kbd_button(ui, Some(icons::COPY), "Copy", Some("Ctrl+C"), false, theme)
                         .clicked()
-                        || (ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::C)))
-                    {
-                        crate::clipboard::copy_refinement(refined_text);
+                        || ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::C));
+                    if copy && crate::clipboard::copy_refinement(refined_text) {
+                        copied_now.set(true);
                     }
 
                     if *applied
                         && (kbd_button(
                             ui,
-                            Some(icons::REFRESH),
+                            Some(icons::UNDO),
                             "Undo",
                             Some("Ctrl+Z"),
                             false,
@@ -1274,10 +1461,9 @@ impl Hud {
                             || ctx.input_mut(|input| {
                                 input.consume_key(egui::Modifiers::CTRL, Key::Z)
                             }))
+                        && crate::clipboard::undo_in_target(target(self.target_hwnd))
                     {
-                        if crate::clipboard::undo_in_target(target(self.target_hwnd)) {
-                            should_close.set(true);
-                        }
+                        should_close.set(true);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1298,8 +1484,16 @@ impl Hud {
             }
         }
 
-        if diff_fit.is_some() {
-            self.diff_fit_height = diff_fit;
+        if let Some(fit) = fit {
+            if matches!(self.state, HudState::SelectingAction) {
+                self.palette_height = Some(fit);
+                self.remember_height(settings, fit);
+            }
+            self.fit_height = Some(fit);
+        }
+        if copied_now.get() {
+            // The user wants the result on the clipboard.
+            self.snapshot = None;
         }
         if should_close.get() {
             self.close();
@@ -1317,7 +1511,7 @@ mod tests {
         let actions = crate::actions::default_actions();
         let config = GroqConfig::default();
         let mut hud = Hud::new();
-        hud.open("copied".into(), Source::Clipboard, true, 0, 0, 0);
+        hud.open("copied".into(), Source::Clipboard, true, 0, 0, 0, None);
 
         hud.activate(&ctx, &actions, 0, &config, "auto");
         assert!(matches!(hud.state, HudState::Processing { .. }));
@@ -1336,7 +1530,7 @@ mod tests {
     fn without_a_late_selection_the_copied_text_stays() {
         let ctx = egui::Context::default();
         let mut hud = Hud::new();
-        hud.open("copied".into(), Source::Clipboard, true, 0, 0, 0);
+        hud.open("copied".into(), Source::Clipboard, true, 0, 0, 0, None);
         hud.resolve_selection(&ctx, None);
         assert_eq!((hud.source, hud.original_text.as_str()), (Source::Clipboard, "copied"));
     }

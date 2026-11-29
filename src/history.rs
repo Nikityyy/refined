@@ -24,6 +24,7 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         action_id: String,
         action_name: String,
@@ -56,7 +57,7 @@ impl HistoryEntry {
     pub fn diff(&self) -> (Vec<DiffChunk>, DiffStats) {
         compute_diff(
             &crate::rich_text::readable(&self.original_text),
-            &crate::rich_text::readable(&self.refined_text),
+            &crate::rich_text::shown(&self.refined_text),
         )
     }
 

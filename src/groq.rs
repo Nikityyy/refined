@@ -245,17 +245,44 @@ pub fn warm_up() {
 /// - Strips only the newlines the model wrapped its answer in, then restores
 ///   the newline run the ORIGINAL selection ended with; dropping it would
 ///   merge two paragraphs on paste (the diff would show a phantom Delete).
-/// - Maps U+2011 (non-breaking hyphen) and removes the zero-width character
-///   class (ZWSP, BOM, word joiner), which otherwise lands
-///   verbatim in the document and silently breaks search, spellcheck, and
-///   hyphenation.
+/// - Maps the hyphens and spaces GPT-OSS models write in place of plain
+///   ones (non-breaking hyphen, narrow no-break space in "z. B." or
+///   "37 °C") back to plain ones, unless the selection itself used them.
+///   Word marks "z.\u{202F}B." as a spelling error.
+/// - Removes the zero-width character class (ZWSP, BOM, word joiner),
+///   which otherwise lands verbatim in the document and silently breaks
+///   search, spellcheck, and hyphenation.
+/// - Rewrites LaTeX formulas as text, unless the selection used LaTeX.
+/// - Drops spaces at line ends, which Markdown would turn into line breaks.
 pub fn clean_generated_text(raw: &str, original: &str) -> String {
+    let plain = |c: char| match c {
+        '\u{2010}' | '\u{2011}' => Some('-'),
+        '\u{00A0}' | '\u{2007}' | '\u{2009}' | '\u{202F}' => Some(' '),
+        _ => None,
+    };
     let mut out: String = raw
         .trim_matches(|c| c == '\r' || c == '\n')
         .chars()
-        .map(|c| if c == '\u{2011}' { '-' } else { c })
+        .map(|c| match plain(c) {
+            Some(replacement) if !original.contains(c) => replacement,
+            _ => c,
+        })
         .filter(|c| !matches!(c, '\u{200B}' | '\u{2060}' | '\u{FEFF}'))
         .collect();
+    if [r"\(", r"\["].iter().any(|open| out.contains(open) && !original.contains(open)) {
+        out = crate::rich_text::latex_to_text(&out);
+    }
+    if out.contains(" \n") || out.contains(" \r") {
+        out = out
+            .split('\n')
+            .map(|line| {
+                let cr = line.ends_with('\r');
+                let kept = line.trim_end_matches('\r').trim_end_matches([' ', '\t']);
+                if cr { format!("{kept}\r") } else { kept.to_owned() }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
 
     let orig_tail: String = original
         .chars()
@@ -599,6 +626,26 @@ mod tests {
             clean_generated_text("convincingly\u{2011}sounding", "x"),
             "convincingly-sounding"
         );
+    }
+
+    #[test]
+    fn clean_maps_lookalike_spaces_unless_the_selection_used_them() {
+        assert_eq!(
+            clean_generated_text("z.\u{202F}B. 37\u{202F}°C, x\u{2010}y", "z. B."),
+            "z. B. 37 °C, x-y"
+        );
+        assert_eq!(clean_generated_text("10\u{00A0}km", "10\u{00A0}km"), "10\u{00A0}km");
+    }
+
+    #[test]
+    fn clean_rewrites_latex_the_selection_did_not_use() {
+        assert_eq!(clean_generated_text(r"so \( x_1 \ge 0 \)", "x"), "so x<sub>1</sub> ≥ 0");
+        assert_eq!(clean_generated_text(r"keep \( x \)", r"keep \( x \)"), r"keep \( x \)");
+    }
+
+    #[test]
+    fn clean_drops_spaces_at_line_ends() {
+        assert_eq!(clean_generated_text("- a  \n- b \r\nc", "x"), "- a\n- b\r\nc");
     }
 
     #[test]

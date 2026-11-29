@@ -36,7 +36,7 @@ pub fn default_actions() -> Vec<ActionItem> {
         ("polish", "Polish", "Fix grammar and improve clarity.", icons::EDIT,
          "Fix grammar, punctuation, and wording. Keep the author's voice and all the original facts. Preserve the paragraph and list layout."),
         ("condense", "Condense", "Keep the essentials and remove repetition.", icons::MINIMIZE,
-         "Shorten the notes by cutting repetition and filler. Keep definitions, distinctions, numerical values, conditions, and exceptions that could matter on an exam."),
+         "Make the text shorter without losing information. Remove only repetition, filler, and wordy phrasing. Keep every fact, number, unit, name, term, condition, exception, contrast (such as not X but Y), and stated reason. Keep qualifiers such as only, not, most, usually, at least, and about, since they change the meaning. Write complete, grammatical sentences, and copy every word you keep exactly as written, including its capitalization. Leave a sentence unchanged if it cannot be shortened without losing meaning."),
         ("expand", "Expand", "Explain the idea with a short example.", icons::MAXIMIZE,
          "Explain the reasoning behind the notes. When helpful, add one short, clearly labeled illustrative example consistent with the notes. Do not invent supporting facts, citations, or dates."),
         ("structure", "Structure", "Turn dense notes into a study outline.", icons::BULLETED_LIST,
@@ -45,6 +45,8 @@ pub fn default_actions() -> Vec<ActionItem> {
          "Rewrite in shorter sentences with familiar words. Briefly define necessary technical terms in context. Keep direction, cause and effect, and exceptions intact."),
         ("flashcards", "Flashcards", "Turn notes into questions for active recall.", icons::CHECKLIST,
          "Replace the notes with only flashcard pairs. Use a Q: line and an A: line for each pair, with a blank line between pairs. Use one meaningful fact, formula, or relationship per card. Every answer must be supported directly by the notes. Do not repeat the source notes or add headings, commentary, or Markdown."),
+        ("distill", "Distill", "Condense, polish, and format for quick reading.", icons::FILTER,
+         "Rewrite the text so it is concise, polished, and easy to scan, while saying exactly what the original says. Content: Cut repetition, filler, and wordy phrasing, and fix grammar and spelling. Every statement must survive with its meaning unchanged. Keep each fact, number, name, term, definition, condition, exception, and stated reason. Keep every negation and contrast, such as \"not X but Y\" or \"not directly via X\", and copy qualifiers such as only, not, most, usually, and about. Keep the author's point of view; do not address the reader. Before answering, check each source sentence against your version. Form: Use Markdown only where it helps reading. Use a bulleted list for three or more parallel points and a numbered list only for steps in order; keep connected reasoning as short paragraphs. Bold at most one key term or conclusion per paragraph or list item. Do not add headings, labels ending in a colon, a title, a summary, arrows, or LaTeX; write formulas as plain text."),
         ("rewrite_as", "Rewrite as...", "Give your own instructions for the rewrite.", icons::REPLACE,
          "Rewrite the text according to this instruction: {user_instruction}"),
     ]
@@ -79,9 +81,10 @@ pub fn refresh_builtins(actions: &mut Vec<ActionItem>) {
             action.default_instruction = default.default_instruction;
             action.description = default.description;
             action.icon = default.icon;
-        } else if default.id == "flashcards"
-            && !actions.iter().any(|action| action.id == default.id)
-        {
+        } else if !actions.iter().any(|action| action.id == default.id) {
+            // Built-in actions cannot be deleted, so a missing one is new in
+            // this version. It joins above "Rewrite as...", which keeps the
+            // number keys of the existing actions.
             actions.push(default);
         }
     }
@@ -160,36 +163,35 @@ mod tests {
     #[test]
     fn rewrite_moves_to_end_without_reordering_other_actions() {
         let mut actions = super::default_actions();
-        actions.swap(5, 6);
+        actions.swap(6, 7);
         let mut custom = actions[0].clone();
         custom.id = "custom".into();
         custom.is_builtin = false;
         actions.push(custom);
         super::refresh_builtins(&mut actions);
-        assert_eq!(actions[5].id, "flashcards");
-        assert_eq!(actions[6].id, "custom");
-        assert_eq!(actions[7].id, "rewrite_as");
-        assert_eq!(actions[7].shortcut, "8");
+        let ids: Vec<_> = actions.iter().map(|action| action.id.as_str()).collect();
+        assert_eq!(&ids[5..], ["flashcards", "distill", "custom", "rewrite_as"]);
+        assert_eq!(actions[8].shortcut, "9");
     }
 
     #[test]
-    fn refresh_keeps_custom_prompts_and_adds_flashcards_once() {
+    fn refresh_keeps_custom_prompts_and_adds_new_builtins_once() {
+        // A settings file from before Flashcards and Distill existed.
         let mut actions = super::default_actions();
-        actions.remove(5);
+        actions.retain(|action| !matches!(action.id.as_str(), "flashcards" | "distill"));
         actions[0].prompt_instruction = "Use my template".into();
         actions[1].prompt_instruction = "Old default".into();
         actions[1].default_instruction = "Old default".into();
         super::refresh_builtins(&mut actions);
         super::refresh_builtins(&mut actions);
-        assert_eq!(actions.len(), 7);
         assert_eq!(actions[0].prompt_instruction, "Use my template");
+        assert_eq!(actions[1].prompt_instruction, actions[1].default_instruction);
+        let ids: Vec<_> = actions.iter().map(|action| action.id.as_str()).collect();
         assert_eq!(
-            actions[1].prompt_instruction,
-            actions[1].default_instruction
+            ids,
+            ["polish", "condense", "expand", "structure", "simplify", "flashcards", "distill", "rewrite_as"]
         );
-        assert_eq!(actions[5].id, "flashcards");
-        assert_eq!(actions[5].shortcut, "6");
-        assert_eq!(actions[6].id, "rewrite_as");
-        assert_eq!(actions[6].shortcut, "7");
+        let shortcuts: Vec<_> = actions.iter().map(|action| action.shortcut.as_str()).collect();
+        assert_eq!(shortcuts, ["1", "2", "3", "4", "5", "6", "7", "8"]);
     }
 }

@@ -39,11 +39,14 @@ pub mod icons {
     pub const MAXIMIZE: &str = "\u{F1014}";
     pub const TEXT: &str = "\u{F1015}";
     pub const CHECKLIST: &str = "\u{F1016}";
+    pub const FILTER: &str = "\u{F1017}";
+    pub const UNDO: &str = "\u{F1018}";
 }
 
 /// Icons offered for custom actions.
-pub const ACTION_ICONS: [&str; 12] = [
+pub const ACTION_ICONS: [&str; 13] = [
     icons::EDIT,
+    icons::FILTER,
     icons::BULLETED_LIST,
     icons::MINIMIZE,
     icons::MAXIMIZE,
@@ -219,29 +222,55 @@ pub fn configure_egui_theme(ctx: &egui::Context, theme: &SpectrumTheme) {
                 (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
             ]
             .into();
+            // egui's 200 px stopped every list of eight or more entries one
+            // row short of fitting; longer model lists still scroll.
+            style.spacing.combo_height = 360.0;
         });
     });
 }
 
+/// How far the icon glyphs move down so their centers meet the middle of
+/// the text's letters, in fractions of the font size.
+///
+/// egui centers a fallback font's line box on the text's line box. The
+/// icons' line box runs from 0.8 em above the baseline to 0.2 em below it,
+/// and their drawing is centered 0.3 em above the baseline, which is also
+/// the middle of mixed-case text. The text font's taller line box therefore
+/// lifts the icons by half the difference: about 0.11 em with Segoe UI.
+fn icon_offset(text_font: &egui::FontData) -> f32 {
+    use skrifa::{instance::{LocationRef, Size}, FontRef, MetadataProvider};
+    let Ok(font) = FontRef::from_index((*text_font.font).as_ref(), text_font.index) else {
+        return 0.0;
+    };
+    let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+    let em = f32::from(metrics.units_per_em);
+    if em <= 0.0 {
+        return 0.0;
+    }
+    let (ascent, descent, gap) = (metrics.ascent / em, -metrics.descent / em, metrics.leading / em);
+    0.5 * (ascent - descent - gap) - 0.3
+}
+
 /// Loads the text fonts, then the Spectrum icons as the last fallback.
 pub fn setup_custom_fonts(ctx: &egui::Context) {
+    use egui::FontFamily::Proportional;
     let mut fonts = egui::FontDefinitions::default();
-    let mut add = |name: &str, data: egui::FontData, first: bool| {
+    add_text_fonts(&mut |name, data, first| {
         fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            if first {
-                family.insert(0, name.to_owned());
-            } else {
-                family.push(name.to_owned());
-            }
+        if let Some(family) = fonts.families.get_mut(&Proportional) {
+            family.insert(if first { 0 } else { family.len() }, name.to_owned());
         }
+    });
+    let text_font = fonts.families[&Proportional].first().and_then(|name| fonts.font_data.get(name));
+    let tweak = egui::FontTweak {
+        y_offset_factor: text_font.map_or(0.0, |font| icon_offset(font)),
+        ..Default::default()
     };
-    add_text_fonts(&mut add);
-    add(
-        "RefinedIcons",
-        egui::FontData::from_static(include_bytes!("../assets/refined-icons.ttf")),
-        false,
-    );
+    let icons = egui::FontData::from_static(include_bytes!("../assets/refined-icons.ttf"));
+    fonts.font_data.insert("RefinedIcons".to_owned(), std::sync::Arc::new(icons.tweak(tweak)));
+    if let Some(family) = fonts.families.get_mut(&Proportional) {
+        family.push("RefinedIcons".to_owned());
+    }
     ctx.set_fonts(fonts);
 }
 

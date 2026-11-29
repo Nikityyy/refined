@@ -33,6 +33,8 @@ pub struct TriggerPayload {
     pub source: crate::hud::Source,
     /// The selection check is still running; its result follows.
     pub detecting: bool,
+    /// The clipboard before the shortcut's copy, put back afterwards.
+    pub snapshot: Option<crate::clipboard::ClipboardSnapshot>,
 }
 
 /// Parses the settings key ("V", "4", "F3") into a Windows virtual key code.
@@ -147,7 +149,7 @@ pub fn start_hotkey_listener(
         while !stopping.load(Ordering::Relaxed) {
             ticks = ticks.wrapping_add(1);
             let ver = hotkey_version.load(Ordering::Relaxed);
-            if ver != version_seen || (registered.is_none() && ticks % 128 == 0) {
+            if ver != version_seen || (registered.is_none() && ticks.is_multiple_of(128)) {
                 version_seen = ver;
                 apply_combo(&hotkey, &failed, &mut registered);
             }
@@ -166,16 +168,18 @@ pub fn start_hotkey_listener(
                             target_hwnd: cap.target_hwnd.0 as isize,
                             source: cap.source,
                             detecting: pending.is_some(),
+                            snapshot: cap.snapshot,
                         }));
-                        // Wake the UI thread NOW so the palette opens
-                        // immediately, not whenever the next frame happens.
+                        // Wake the palette now. Its window, unlike the
+                        // hidden root, repaints at once (see app.rs).
+                        ctx.request_repaint_of(crate::hud::viewport_id());
                         ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
                         if let Some(pending) = pending {
                             let _ = sender.send(match pending.finish() {
                                 Some(text) => HotkeyEvent::SelectionFound(text),
                                 None => HotkeyEvent::SelectionChecked,
                             });
-                            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                            ctx.request_repaint_of(crate::hud::viewport_id());
                         }
                     }
                 }

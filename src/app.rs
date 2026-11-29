@@ -69,7 +69,7 @@ pub struct RefinedApp {
     pub studio: Studio,
     pub studio_open: Arc<AtomicBool>,
     pub _tray: Tray,
-    pub hotkey_rx: Receiver<HotkeyEvent>,
+    pub hotkey_rx: Arc<Mutex<Receiver<HotkeyEvent>>>,
     pub hotkey_failed: Arc<AtomicBool>,
     pub quitting: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -86,6 +86,8 @@ pub struct RefinedApp {
     #[cfg(not(windows))]
     hide_after_first_paint: bool,
     fonts_loaded: bool,
+    /// Where the palette was last shown, kept while it is hidden.
+    hud_geometry: (egui::Pos2, f32),
     /// Live keybind shared with the hotkey thread; bumped via
     /// `hotkey_version` after a Settings change to trigger re-registration.
     pub hotkey: Arc<Mutex<HotkeyConfig>>,
@@ -220,7 +222,7 @@ impl RefinedApp {
             },
             studio_open,
             _tray: tray,
-            hotkey_rx,
+            hotkey_rx: Arc::new(Mutex::new(hotkey_rx)),
             hotkey_failed,
             quitting,
             #[cfg(windows)]
@@ -235,6 +237,7 @@ impl RefinedApp {
             #[cfg(not(windows))]
             hide_after_first_paint: !initially_visible,
             fonts_loaded: false,
+            hud_geometry: (egui::Pos2::new(200.0, 200.0), 300.0),
             hotkey,
             hotkey_version,
             hotkey_applied: hotkey_cfg,
@@ -244,6 +247,59 @@ impl RefinedApp {
             demo_run_action,
         }
     }
+}
+
+/// Opens the palette for shortcut presses and applies late selection
+/// checks. Returns whether the palette opened.
+///
+/// The palette's own frame calls this first: eframe delays repaints of a
+/// hidden window by up to 100 ms when another thread asks for them, and on
+/// Windows the palette's window stays visible to eframe, only cloaked.
+fn handle_hotkey_events(
+    events: &Mutex<Receiver<HotkeyEvent>>,
+    hud: &Mutex<Hud>,
+    store: &Mutex<Store>,
+    ctx: &egui::Context,
+) -> bool {
+    let Ok(events) = events.try_lock() else { return false };
+    let mut opened = false;
+    for event in events.try_iter() {
+        let payload = match event {
+            HotkeyEvent::Open(payload) => payload,
+            HotkeyEvent::SelectionFound(text) => {
+                hud.lock().unwrap().resolve_selection(ctx, Some(text));
+                continue;
+            }
+            HotkeyEvent::SelectionChecked => {
+                hud.lock().unwrap().resolve_selection(ctx, None);
+                continue;
+            }
+        };
+        if payload.source != crate::hud::Source::Nothing {
+            crate::groq::warm_up();
+        }
+        let paste_copied = store.lock().unwrap().settings.paste_copied_text;
+        let mut hud = hud.lock().unwrap();
+        hud.paste_copied = paste_copied;
+        hud.open(
+            payload.selected_text,
+            payload.source,
+            payload.detecting,
+            payload.cursor_x,
+            payload.cursor_y,
+            payload.target_hwnd,
+            payload.snapshot,
+        );
+        // The builder only moves the window when the position changes,
+        // and the palette may have been dragged elsewhere since.
+        ctx.send_viewport_cmd_to(
+            crate::hud::viewport_id(),
+            ViewportCommand::OuterPosition(hud.position),
+        );
+        ctx.request_repaint_of(crate::hud::viewport_id());
+        opened = true;
+    }
+    opened
 }
 
 #[cfg(windows)]
@@ -310,36 +366,10 @@ impl eframe::App for RefinedApp {
         }
         self.root_window_hidden = studio_hidden;
 
-        for event in self.hotkey_rx.try_iter() {
-            let payload = match event {
-                HotkeyEvent::Open(payload) => payload,
-                HotkeyEvent::SelectionFound(text) => {
-                    self.hud.lock().unwrap().resolve_selection(ctx, Some(text));
-                    continue;
-                }
-                HotkeyEvent::SelectionChecked => {
-                    self.hud.lock().unwrap().resolve_selection(ctx, None);
-                    continue;
-                }
-            };
-            if payload.source != crate::hud::Source::Nothing {
-                crate::groq::warm_up();
-            }
-            let paste_copied = self.store.lock().unwrap().settings.paste_copied_text;
-            let mut hud = self.hud.lock().unwrap();
-            hud.paste_copied = paste_copied;
-            hud.open(
-                payload.selected_text,
-                payload.source,
-                payload.detecting,
-                payload.cursor_x,
-                payload.cursor_y,
-                payload.target_hwnd,
-            );
-            if studio_hidden {
-                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-                ctx.request_repaint();
-            }
+        if handle_hotkey_events(&self.hotkey_rx, &self.hud, &self.store, ctx) && studio_hidden {
+            // The root draws the palette's window; it is hidden itself.
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
         }
 
         let hud_id = crate::hud::viewport_id();
@@ -392,7 +422,7 @@ impl eframe::App for RefinedApp {
 because AI models are unable to distinguishes between facts and convincing-sounding \
 nonsense, which is a very serious problem for publishing.\n";
                 let mut hud = self.hud.lock().unwrap();
-                hud.open(sample.to_string(), crate::hud::Source::Selection, false, 260, 180, 0);
+                hud.open(sample.to_string(), crate::hud::Source::Selection, false, 260, 180, 0, None);
                 hud.demo_sticky = true;
                 self.studio_open.store(true, Ordering::Relaxed);
                 ctx.request_repaint();
@@ -438,23 +468,27 @@ nonsense, which is a very serious problem for publishing.\n";
         let spectrum_theme = SpectrumTheme::for_mode(is_dark);
         theme::configure_egui_theme(&ctx, &spectrum_theme);
 
-        let hud_layout = {
+        let (hud_open, position, height) = {
             let hud = self.hud.lock().unwrap();
-            hud.is_visible.then(|| {
-                let store = self.store.lock().unwrap();
-                (hud.position, hud.desired_height(&store.settings))
-            })
+            let store = self.store.lock().unwrap();
+            (hud.is_visible, hud.position, hud.desired_height(&store.settings))
         };
-        if !self.fonts_loaded && (hud_layout.is_some() || self.studio_open.load(Ordering::Relaxed))
-        {
+        if !self.fonts_loaded && (hud_open || self.studio_open.load(Ordering::Relaxed)) {
             theme::setup_custom_fonts(&ctx);
             self.fonts_loaded = true;
         }
-        let hud_open = hud_layout.is_some();
-        if let Some((position, height)) = hud_layout {
+        // The palette window lives as long as the app and is only hidden
+        // between uses: creating a window and its GL surface on every
+        // shortcut press delayed the palette noticeably.
+        if hud_open {
+            self.hud_geometry = (position, height);
+        }
+        let (position, height) = self.hud_geometry;
+        {
             let hud = self.hud.clone();
             let store = self.store.clone();
             let studio_open = self.studio_open.clone();
+            let hotkey_rx = self.hotkey_rx.clone();
             ctx.show_viewport_deferred(
                 crate::hud::viewport_id(),
                 egui::ViewportBuilder::default()
@@ -469,7 +503,9 @@ nonsense, which is a very serious problem for publishing.\n";
                     .with_visible(false),
                 move |ui, _| {
                     let ctx = ui.ctx().clone();
+                    handle_hotkey_events(&hotkey_rx, &hud, &store, &ctx);
                     let mut hud = hud.lock().unwrap();
+                    hud.park(&ctx);
                     if !hud.is_visible || (hud.presented && hud.dismiss_requested(ui)) {
                         hud.close_window(&ctx);
                         return;
@@ -502,11 +538,23 @@ nonsense, which is a very serious problem for publishing.\n";
                     if !hud.is_visible {
                         hud.close_window(&ctx);
                     } else {
-                        if !hud.presented {
-                            hud.present(&ctx);
-                        }
                         let next_height = hud.desired_height(&store.settings);
+                        let window_height = ctx.content_rect().height();
+                        if (next_height - window_height).abs() > 0.5 {
+                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
+                                crate::hud::WIDTH,
+                                next_height,
+                            )));
+                        }
+                        if !hud.presented {
+                            if hud.ready_to_present(window_height, next_height) {
+                                hud.present(&ctx);
+                            } else {
+                                ctx.request_repaint();
+                            }
+                        }
                         if (next_height - height).abs() > 0.5 {
+                            // Keeps the root's window builder in step.
                             ctx.request_repaint_of(ViewportId::ROOT);
                         }
                     }
@@ -516,7 +564,7 @@ nonsense, which is a very serious problem for publishing.\n";
                     }
                 },
             );
-            if !self.hud.lock().unwrap().presented {
+            if hud_open && !self.hud.lock().unwrap().presented {
                 ctx.request_repaint();
             }
         }

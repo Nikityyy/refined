@@ -122,6 +122,13 @@ fn push_script(plain: &mut String, script: Script, text: &str) {
     }
 }
 
+/// A result as the document shows it: formatting marks such as `**` and
+/// list markers in Markdown become the plain text that goes with the
+/// formatting. Used for a result's diff and preview.
+pub fn shown(result: &str) -> String {
+    render(result).map_or_else(|| readable(result), |rich| rich.plain)
+}
+
 /// The text as plain-text editors receive it: `<sub>` and `<sup>` tags
 /// become sub- and superscript characters. Used for diffs and word counts.
 pub fn readable(text: &str) -> String {
@@ -426,6 +433,130 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+/// Rewrites inline LaTeX, `\( ... \)` and `\[ ... \]`, as plain text with
+/// `<sub>` and `<sup>` tags. Word shows LaTeX as raw backslashes, and the
+/// models write it now and then despite being asked not to.
+pub fn latex_to_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(['\\']) {
+        let close = match rest[start..].get(..2) {
+            Some(r"\(") => r"\)",
+            Some(r"\[") => r"\]",
+            _ => {
+                out.push_str(&rest[..start + 1]);
+                rest = &rest[start + 1..];
+                continue;
+            }
+        };
+        let Some(length) = rest[start + 2..].find(close) else { break };
+        out.push_str(&rest[..start]);
+        out.push_str(&latex_math(rest[start + 2..start + 2 + length].trim()));
+        rest = &rest[start + 2 + length + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn latex_math(math: &str) -> String {
+    const SYMBOLS: [(&str, &str); 40] = [
+        ("cdot", "·"), ("times", "×"), ("div", "÷"), ("pm", "±"), ("geq", "≥"), ("ge", "≥"),
+        ("leq", "≤"), ("le", "≤"), ("neq", "≠"), ("ne", "≠"), ("approx", "≈"), ("infty", "∞"),
+        ("rightarrow", "→"), ("to", "→"), ("Rightarrow", "⇒"), ("in", "∈"), ("sum", "Σ"),
+        ("prod", "∏"), ("int", "∫"), ("partial", "∂"), ("Delta", "Δ"), ("alpha", "α"),
+        ("beta", "β"), ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ε"), ("varepsilon", "ε"),
+        ("lambda", "λ"), ("mu", "μ"), ("pi", "π"), ("rho", "ρ"), ("sigma", "σ"),
+        ("theta", "θ"), ("phi", "φ"), ("omega", "ω"), ("Omega", "Ω"), ("ldots", "…"),
+        ("dots", "…"), ("circ", "°"), ("degree", "°"),
+    ];
+    let chars: Vec<char> = math.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    // A braced group, or else the single next character.
+    let group = |i: &mut usize| -> String {
+        if chars.get(*i) == Some(&'{') {
+            let mut depth = 0;
+            let start = *i + 1;
+            while *i < chars.len() {
+                match chars[*i] {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            *i += 1;
+                            return latex_math(&chars[start..*i - 1].iter().collect::<String>());
+                        }
+                    }
+                    _ => {}
+                }
+                *i += 1;
+            }
+            latex_math(&chars[start..].iter().collect::<String>())
+        } else {
+            *i += 1;
+            chars.get(*i - 1).map(|c| c.to_string()).unwrap_or_default()
+        }
+    };
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 1;
+                let name: String = chars[i..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+                i += name.chars().count();
+                // A space only ends the command name.
+                if !name.is_empty() && chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                match name.as_str() {
+                    "" => {
+                        // \, \; \! are spacing; \{ \} \% are literal.
+                        if let Some(&c) = chars.get(i) {
+                            if !matches!(c, ',' | ';' | '!' | ':') {
+                                out.push(c);
+                            } else if c != '!' {
+                                out.push(' ');
+                            }
+                            i += 1;
+                        }
+                    }
+                    "frac" => {
+                        let (top, bottom) = (group(&mut i), group(&mut i));
+                        let wrap = |part: String| {
+                            if part.chars().all(|c| c.is_alphanumeric() || c == '.') { part } else { format!("({part})") }
+                        };
+                        out.push_str(&format!("{}/{}", wrap(top), wrap(bottom)));
+                    }
+                    "sqrt" => out.push_str(&format!("√({})", group(&mut i))),
+                    "text" | "mathrm" | "mathbf" | "operatorname" => out.push_str(&group(&mut i)),
+                    "left" | "right" | "displaystyle" | "quad" | "qquad" => {}
+                    name => match SYMBOLS.iter().find(|(latex, _)| *latex == name) {
+                        // Relations are spaced like the "=" below.
+                        Some((_, symbol)) if "≥≤≠≈→⇒∈".contains(symbol) => {
+                            out.push_str(&format!(" {symbol} "));
+                        }
+                        Some((_, symbol)) => out.push_str(symbol),
+                        None => out.push_str(name),
+                    },
+                }
+            }
+            '_' | '^' => {
+                let tag = if chars[i] == '_' { "sub" } else { "sup" };
+                i += 1;
+                let inner = group(&mut i);
+                out.push_str(&format!("<{tag}>{inner}</{tag}>"));
+            }
+            '{' | '}' => i += 1,
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    // "a=b" reads better spaced, as the rest of the text is.
+    let spaced = out.replace('=', " = ");
+    spaced.split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 fn end_line(text: &mut String) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -548,5 +679,27 @@ mod tests {
     #[test]
     fn leaves_unformatted_text_to_the_standard_paste_path() {
         assert!(render("Ordinary text").is_none());
+    }
+
+    #[test]
+    fn inline_latex_becomes_text_with_scripts() {
+        assert_eq!(
+            super::latex_to_text(r"z. B. \( a_{n+1}=2\cdot a_n+3 \) mit \( a_1=1 \)."),
+            "z. B. a<sub>n+1</sub> = 2·a<sub>n</sub>+3 mit a<sub>1</sub> = 1."
+        );
+        assert_eq!(
+            super::latex_to_text(r"\[ x^2 \ge \frac{1}{2} \] and \(\sqrt{b}\)"),
+            "x<sup>2</sup> ≥ 1/2 and √(b)"
+        );
+        assert_eq!(super::latex_to_text(r"no math \ here"), r"no math \ here");
+    }
+
+    #[test]
+    fn shown_results_drop_markdown_marks() {
+        assert_eq!(
+            super::shown("Der **Rohgewinn** ist:\n\n1. **Buchung**: x<sub>1</sub>\n2. y"),
+            "Der Rohgewinn ist:\n1. Buchung: x₁\n2. y"
+        );
+        assert_eq!(super::shown("plain B<sub>n</sub>"), "plain Bₙ");
     }
 }
